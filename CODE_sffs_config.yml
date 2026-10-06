@@ -1,0 +1,31 @@
+# Recommended SFFS config - Fuzhou 30 m SRTM test tile (Bout et al. workflow)
+base_dir: .
+input_dir: input
+output_dir: output
+dem_name: data/dem/fuzhou_srtm30m_dem.tif
+
+rainfall_mode: uniform
+rain_gain: 2.0
+event_duration: 3600
+
+default_manning: 0.10
+min_dem_elevation: 0.0
+steady_state_velocity: 0.8
+manning_min_slope: 0.001
+
+use_d8_accumulation: true
+stream_burn_depth: 0.5
+stream_burn_percentile: 90
+
+use_diffusive_solver: false
+diffusive_max_iterations: 150
+diffusive_min_iterations: 45
+
+s_max_percentile: 100
+drainage_area_percentile: 0
+hillslope_slope_taper: 0
+channel_upstream_factor: 0
+
+smooth_discharge: false
+smooth_flow_height: false
+use_taudem: false

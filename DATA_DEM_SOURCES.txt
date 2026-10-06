@@ -1,0 +1,4 @@
+DEM: fuzhou_srtm30m_dem.tif
+Source: NASA SRTM GL1 (~30 m), via Mapzen/Skadi mirror on AWS Open Data; tile N26E119 — https://s3.amazonaws.com/elevation-tiles-prod/skadi/N26/N26E119.hgt.gz
+Clip bbox (WGS84): (119.275, 26.045, 119.335, 26.105)
+Grid: 205 x 225 cells, ~0.0 m resolution

@@ -1,0 +1,28 @@
+SFFS blobbiness metrics (Fuzhou 30m test domain)
+================================================
+
+BEFORE (MDFA accumulation, circular rainfall.tif, uniform_filter Q + median_filter h):
+  Moran's I:           0.939
+  Rainfall correlation: 0.648
+  log(h)-log(Q) corr:   0.804
+  CC count (p50 h):     108
+  CC max area (cells):  16262
+  CC mean area:         175
+  Grid checkerboard:    0.001
+
+AFTER (D8 accumulation, uniform rain, no Q/h filters, stream burn 0.5m, diffusive >=45 iter):
+  Moran's I:           0.491
+  Rainfall correlation:-0.026
+  log(h)-log(Q) corr:   0.927
+  CC count (p50 h):     398
+  CC max area (cells):  703
+  CC mean area:         18
+  Grid checkerboard:    0.001
+
+Interpretation:
+- Moran's I halved: less large-scale blob autocorrelation.
+- Rain imprint removed (0.65 -> ~0): circular storm was a major blob driver.
+- Largest connected patch shrank 23x: no single circular inundation blob.
+- h follows Q along D8 network more tightly (0.93 vs 0.80).
+
+Run: python test_sffs.py

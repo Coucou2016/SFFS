@@ -1,0 +1,31 @@
+SFFS Fuzhou iteration log (30 m SRTM, uniform 50 mm/h base, T=3600 s)
+Metrics: morans_i | speckle_frac | log_h_q | rain_corr | h_max_cm | wet_frac
+Stop targets: morans<0.7, log_h_q>0.85, rain_corr~0, dendritic Q/h visually
+================================================================================
+R1 | Baseline: D8+diffusive+min_slope0.005 | prior | 0.491 | 0.726 | 0.927 | -0.026 | 15.1 | 0.313
+R2 | Disable diffusive; true bed slope; s_max p100 | use_diffusive=false | 0.132 | 0.677 | 0.818 | -0.019 | 36.9 | 1.000
+R3 | Hard drainage mask p88 + rain_gain 2 | drainage_area_percentile=88 | 0.154 | 0.958 | 0.764 | 0.018 | 55.9 | 0.151
+R4 | Slope taper 0.012 + rain_gain 2 | hillslope_slope_taper | 0.326 | 0.665 | 0.384 | 0.022 | 16.9 | 0.698
+R5 | Manning-only rain_gain 2 (6.8 km) | no masks | 0.132 | 0.677 | 0.825 | -0.019 | 55.9 | 1.000
+R6 | MDFA accumulation | use_d8=false | 0.162 | 0.690 | 0.805 | -0.018 | 41.2 | 1.000
+R7 | 12 km tile + partial SS v=0.2 + upstream mask 2.5x | expand BBOX | 0.323 | 0.800 | 0.683 | 0.026 | 93.5 | 0.039
+R8 | 12 km tile no mask | partial SS off (v=0.8) | 0.289 | 0.067 | 0.591 | 0.039 | 93.5 | 0.999
+R9 | 6.8 km restored + n=0.08 rain_gain 2 | small BBOX | 0.132 | 0.677 | 0.825 | -0.019 | 48.9 | 1.000
+R10 | n=0.06 min_slope 0.0002 rain 2.5 | tuning | 0.098 | 0.677 | 0.743 | -0.020 | 66.7 | 1.000
+
+FINAL (R5/R9): Manning-only D8, stream burn 0.5 m, rain_gain 2, no diffusive
+  morans_i=0.132  speckle=0.677  log_h_q=0.825  rain_corr=-0.019  h_max=56cm  h_p95=8.8cm
+
+Root causes found:
+- Eq.17 diffusive solver at 30 m creates salt-and-pepper h (disable for this tile).
+- Circular rainfall.tif imprint removed via rainfall_mode: uniform.
+- min_slope floor + 50 mm/h on all cells => near-100% wet_frac (kinematic sheet on flats).
+- Q-based channel mask useless (every cell has local rainfall Q); drainage p88 mask fragments network.
+- Partial steady-state inactive on 6.8 km tile (s_max~747 m < s_ss=2880 m).
+- 12 km tile + active partial SS => single large inundation blob (cc_max 91543).
+- speckle_frac penalizes thin dendritic lines (median-3 filter), not only noise.
+
+Commands:
+  python scripts/prepare_fuzhou_dem.py
+  python test_sffs.py
+  python scripts/diagnose_blobbiness.py
