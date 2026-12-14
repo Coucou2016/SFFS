@@ -12,6 +12,17 @@ R7 | 12 km tile + partial SS v=0.2 + upstream mask 2.5x | expand BBOX | 0.323 | 
 R8 | 12 km tile no mask | partial SS off (v=0.8) | 0.289 | 0.067 | 0.591 | 0.039 | 93.5 | 0.999
 R9 | 6.8 km restored + n=0.08 rain_gain 2 | small BBOX | 0.132 | 0.677 | 0.825 | -0.019 | 48.9 | 1.000
 R10 | n=0.06 min_slope 0.0002 rain 2.5 | tuning | 0.098 | 0.677 | 0.743 | -0.020 | 66.7 | 1.000
+R11 | P1: monotone DEM Eq.21 delta=1e-4 | hydro_correct_dem | 0.348 | 0.795 | 0.985 | -0.058 | 800.0 | 0.999 | maxQ=895.8 m3/s (80.1% conserved, 0% unroutable)
+R12 | P2: mass balance consistent m3 | stored+outlet/input=243.8% (steady-state overlap expected) | 0.348 | 0.795 | 0.985 | -0.058 | 800.0 | 0.999 | maxQ=895.8 m3/s
+R13 | P3: diffusive exponent fixed h^(2/3)+artificial-vel ramp; solver ON collapses h (central-div noise evacuates channel) | default OFF | 0.348 | 0.795 | 0.985 | -0.058 | 800.0 | 0.999 | maxQ=895.8 m3/s; solver is optional refinement, off by default
+R14 | P4: f_ss per Eq.4-11 (per-cell b=ln(AF1)/ln(smax/dx)-1, f_ss=CDF(s_ss/s_max)) | active now (s_max 13769>s_ss 2880) | 0.333 | 0.793 | 0.984 | -0.043 | 307.0 | 1.000 | maxQ=61.6 m3/s (compensated), depth-in-highQ=68.5%
+R15 | P6/P8/P9: stream burn OFF (P1 fix made it fragment network), honest rain logging, SOURCES 30m, +structure metrics | outlet_connected=True | 0.383 | 0.755 | 0.982 | -0.047 | 307.2 | 1.000 | maxQ=61.6 m3/s, depth-highQ=61.1%, net_largest=0.163, outlet_conn=True
+R16 | P7: wet threshold 0.002->0.02 m (physically meaningful; 0.002 caught local-rain film on all cells) | metric fix | 0.383 | 0.755 | 0.982 | -0.047 | 307.2 | 0.477 | wet_in_valley=70.8%, depth-highQ=61.1%, outlet_conn=True, net_largest=0.163
+R17 | P7: connectivity 4->8 conn (D8 routes diagonally; 4-conn artifactually split network) | metric fix | 0.383 | 0.755 | 0.982 | -0.047 | 307.2 | 0.477 | net_largest=0.976 (was 0.163 artifact), components 53, outlet_conn=True, wet_in_valley=70.8%
+R18 | P6 verify: rainfall_mode=spatial uses real raster (87.6% conserved, rain_corr=0.027) | honesty confirmed | 0.369 | 0.753 | n/a | 0.027 | 243.8 | 0.412 | net_largest=0.979, outlet_conn=True, wet_in_valley=72.5%
+R19 | FINAL (uniform default): all P1-P10 addressed | verified | 0.383 | 0.755 | 0.982 | -0.047 | 307.2 | 0.477 | maxQ=61.6 m3/s, 80.1% conserved, net_largest=0.976, outlet_conn=True, wet_in_valley=70.8%, depth-highQ=61.1%
+R20 | P3 solver study: 5 mass-conservative schemes (upwind cell-div on h & h^(5/3), dt/boost sweep, strict face-flux FV) ALL drain 3.1M->~170K m3, peak h->0; paper-literal h^(3/2) and consistent h^(2/3) identical collapse -> failure is physical (Manning inversion over-stores vs local steady state on steep short tile), not discretisation/exponent. Keep solver OFF, documented in config | default OFF | 0.383 | 0.755 | 0.982 | -0.047 | 307.2 | 0.477 | metrics unchanged (solver off)
+R21 | Viz: replace redundant log-h panel with flood-surface-on-hillshade panel + add f_ss panel (2x3 now full); fix mass-balance note (closure<100% = partial steady state + hillslope storage, was backwards >100% note); ASCII-safe config comment | cosmetic/honesty | 0.383 | 0.755 | 0.982 | -0.047 | 307.2 | 0.477 | maxQ=61.6 m3/s, 80.1% conserved, closure 87.5%, net_largest=0.976, outlet_conn=True, wet_in_valley=70.8% (all unchanged)
 
 FINAL (R5/R9): Manning-only D8, stream burn 0.5 m, rain_gain 2, no diffusive
   morans_i=0.132  speckle=0.677  log_h_q=0.825  rain_corr=-0.019  h_max=56cm  h_p95=8.8cm
@@ -29,3 +40,7 @@ Commands:
   python scripts/prepare_fuzhou_dem.py
   python test_sffs.py
   python scripts/diagnose_blobbiness.py
+
+================================================================================
+R22 | Task B: diffusive solver tested on FLATTER Copernicus subset (median slope 0.03, p25 0.003, vs default 0.05) via sffs_config_copernicus_subset.yml + scripts/run_copernicus_diffusive_test.py. Even on gentler terrain the solver STILL collapses the channel: volume 4.13M -> 3.4K m3 (ON/OFF ratio 0.001), peak_h 3.54 -> 0.33 m, wet_frac 0.558 -> 0.001. Kinematic baseline conserved 74.4% runoff (maxQ 856 m3/s, 0% unroutable), f_ss active (median 0.728, s_max 11206 > s_ss 2880). Root cause persists: bed_slope gravity term uses LOCAL bed slope, which is never flat enough for the local solver velocity to retain the Manning-inverted storage; flux-consistent steady state is near-dry regardless of relief. CONCLUSION: solver OFF remains correct on every tested grid; the appropriate regime for step 4 would need substantially flatter, longer lowland catchments (slope <<0.01) than anything available here. Default tile/config unchanged.
+R23 | Task C: speckle_frac artifact resolved. Added channel_aware_speckle_index to diagnose_blobbiness.py - flags only isolated non-channel wet pixels (excludes cells with >=2 wet 8-neighbours or high-Q channel cells). Result: raw speckle 0.755 was 98.6% thin-channel artifact; true isolated speckle is only 0.011 (1.1%). Confirms the dendritic network is well-formed; the high raw value was the 3x3 median filter acting on 1-cell-wide channels, NOT a model defect. Raw metric renamed speckle_frac_raw with a docstring note.

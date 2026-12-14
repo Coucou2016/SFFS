@@ -14,10 +14,27 @@ steady_state_velocity: 0.8
 manning_min_slope: 0.001
 
 use_d8_accumulation: true
-stream_burn_depth: 0.5
+# Stream burn disabled after P1 fix: with routing restored (Eq. 21) the burn
+# fragments the network (net_largest_frac 0.04 vs 0.16, breaks outlet connectivity).
+stream_burn_depth: 0.0
 stream_burn_percentile: 90
 
+# P3 (paper section 2.4 diffusive-wave solver) - verified NOT cleanly achievable
+# on this tile, kept OFF. Five mass-conservative schemes (upwind cell-divergence
+# on h and on h^(5/3), a dt/boost sweep, and a strictly-conservative face-flux
+# finite-volume scheme) all drain the tile to ~5% of the Manning-inverted volume
+# (3.1M -> ~170K m3) and collapse peak h to 0. Root cause is physical, not the
+# discretisation:
+# the Manning inversion over-stores water relative to what local physics supports.
+# A bounded deep steady state would need stored ~= Q_peak * s_max / v ~ 1.0-1.7M m3
+# at v=0.5-0.8 m/s, but the local solver velocity on steep cells (median slope
+# ~0.05) is lower and the deep-channel cell exports faster than upstream resupplies,
+# so the flux-consistent steady state is a near-dry channel. Both the paper's
+# literal h^(3/2) velocity exponent and the friction-consistent h^(2/3) give the
+# same collapse, confirming it is the tile/initial-condition mismatch, not the
+# exponent. The Manning inversion alone yields the better flood map here.
 use_diffusive_solver: false
+diffusive_dt_boost: 20.0
 diffusive_max_iterations: 150
 diffusive_min_iterations: 45
 

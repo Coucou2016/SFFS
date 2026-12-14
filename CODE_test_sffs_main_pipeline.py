@@ -253,12 +253,10 @@ def write_tif_with_nodata(path, arr, meta, nodata_value=-9999):
 # NEW UTILITY: Hydrological correction of DEM ---------------------------------
 
 def fill_depressions(dem, nodata=np.nan):
-    """Fill depressions in a DEM (priority-flood).
+    """Fill depressions in a DEM (classic priority-flood, exactly-level plateaus).
 
-    This avoids spurious local minima that unrealistically trap water and
-    distort flow routing when using kinematic / diffusive approximations
-    (Bout & Jetten, 2018; Bout et al., 2018). The algorithm is a minimal
-    pure-Python implementation of the priority-flood technique.
+    Retained for reference/comparison. Produces zero-gradient plateaus on
+    filled terrain; prefer `hydro_correct_dem` for routing (paper Eq. 21).
 
     Parameters
     ----------
@@ -270,8 +268,7 @@ def fill_depressions(dem, nodata=np.nan):
     Returns
     -------
     np.ndarray with identical shape where all internally-drained depressions
-    are raised to the lowest spill elevation, guaranteeing drainage towards
-    the model boundary.
+    are raised to the lowest spill elevation.
     """
     import numpy as _np
     rows, cols = dem.shape
@@ -310,15 +307,87 @@ def fill_depressions(dem, nodata=np.nan):
                 heapq.heappush(pq, (new_elev, ni, nj))
     return filled
 
+
+def hydro_correct_dem(dem, delta=1e-4, nodata=np.nan):
+    """Monotone DEM reconstruction per Bout et al. (2023) Eq. 21.
+
+    Priority-flood seeded at the domain boundary, but every cell processed is
+    raised to at least ``spill_elevation + delta``. This realises the modified
+    slope S_mod = max(delta, S(x)): the corrected surface is strictly
+    monotonically increasing away from the boundary, so every interior cell is
+    guaranteed at least one strictly-lower neighbour. Unlike the classic
+    priority-flood (which leaves exactly-level plateaus where D8 routing
+    terminates), this keeps the full drainage network connected.
+
+    Parameters
+    ----------
+    dem : np.ndarray
+        2-D elevation (m), NaN outside the domain.
+    delta : float, optional
+        Minimum elevation increment per grid-cell step (m). Must be positive.
+        1e-4 m/cell adds at most ~5 mm across a 46k-cell tile: hydraulically
+        negligible but sufficient for exact flow-direction determination.
+    nodata : float, optional
+        Nodata value; defaults to NaN.
+
+    Returns
+    -------
+    np.ndarray, same shape, strictly drainable towards the boundary.
+    """
+    import numpy as _np
+    if delta <= 0:
+        raise ValueError('delta must be positive for strict monotonicity')
+    rows, cols = dem.shape
+    filled = dem.copy()
+    if _np.isnan(nodata):
+        nodata_mask = _np.isnan(filled)
+    else:
+        nodata_mask = filled == nodata
+
+    processed = _np.zeros_like(filled, dtype=bool)
+    pq = []  # priority queue with (elev, i, j)
+
+    for i in range(rows):
+        for j in range(cols):
+            if nodata_mask[i, j]:
+                processed[i, j] = True
+                continue
+            if i == 0 or j == 0 or i == rows - 1 or j == cols - 1:
+                heapq.heappush(pq, (filled[i, j], i, j))
+                processed[i, j] = True
+
+    directions = [(-1, 0), (1, 0), (0, -1), (0, 1),
+                  (-1, -1), (-1, 1), (1, -1), (1, 1)]
+
+    while pq:
+        elev, i, j = heapq.heappop(pq)
+        for di, dj in directions:
+            ni, nj = i + di, j + dj
+            if 0 <= ni < rows and 0 <= nj < cols and not processed[ni, nj]:
+                processed[ni, nj] = True
+                # Eq. 21: S_mod = max(delta, S) -> strictly monotone surface
+                new_elev = max(filled[ni, nj], elev + delta)
+                filled[ni, nj] = new_elev
+                heapq.heappush(pq, (new_elev, ni, nj))
+    return filled
+
 # -----------------------------------------------------------------------------
 # 4. 全局配置（可选 sffs_config.yml）
 # -----------------------------------------------------------------------------
 
 ROOT = pathlib.Path(__file__).resolve().parent
 
-cfg_path = ROOT / 'sffs_config.yml'
+# The default config is sffs_config.yml (the verified 6.8 km SRTM tile, solver
+# OFF). An alternative config (e.g. the flatter Copernicus subset used to
+# evaluate the diffusive solver, task B) can be selected without touching the
+# default by setting the SFFS_CONFIG environment variable to the config path.
+_env_cfg = os.environ.get('SFFS_CONFIG')
+cfg_path = pathlib.Path(_env_cfg) if _env_cfg else (ROOT / 'sffs_config.yml')
+if not cfg_path.is_absolute():
+    cfg_path = ROOT / cfg_path
 if cfg_path.exists():
     cfg = yaml.safe_load(cfg_path.read_text()) or {}
+    print(f'Using config: {cfg_path}')
 else:
     cfg = {}
 
@@ -463,14 +532,16 @@ else:
     rainfall = np.full(ref_shape, 1.39e-5, dtype='float32') # Default: 50 mm/hr
     print(f"Using default rainfall: 50 mm/hr = {1.39e-5:.2e} m/s")
 
-# Optional rainfall pattern override (circular spatial rain imprints blob cores)
+# Optional rainfall pattern override.
+# NOTE: 'uniform'/'valley' REPLACE the raster on disk. Set to 'spatial' to use
+# input/rainfall.tif as-is (currently a documented 50/25/5 mm/h synthetic storm).
 _rain_mode = str(cfg.get('rainfall_mode', 'spatial')).lower()
 if _rain_mode in ('uniform', 'valley'):
     ny, nx = ref_shape
     rate_mm_h = 50.0
     if _rain_mode == 'uniform':
         rainfall = np.full(ref_shape, rate_mm_h / 1000.0 / 3600.0, dtype='float32')
-        print(f"Rainfall mode=uniform: {rate_mm_h:.0f} mm/hr everywhere")
+        print(f"Rainfall mode=uniform: OVERRIDING rainfall.tif with {rate_mm_h:.0f} mm/hr everywhere")
     else:
         yy, xx = np.mgrid[0:ny, 0:nx]
         cy, cx = ny / 2.0, nx / 2.0
@@ -480,7 +551,9 @@ if _rain_mode in ('uniform', 'valley'):
             dist < r0, 50.0, np.where(dist < 0.6 * min(ny, nx), 30.0, 10.0)
         )
         rainfall = (rate_mm_h_arr / 1000.0 / 3600.0).astype('float32')
-        print("Rainfall mode=valley: elongated Gaussian storm along domain axis")
+        print("Rainfall mode=valley: OVERRIDING rainfall.tif with elongated synthetic storm")
+else:
+    print("Rainfall mode=spatial: using rainfall.tif as-is")
 
 # 可选降雨放大因子 (default 1.0)
 rain_gain = float(cfg.get('rain_gain', 1.0))
@@ -787,6 +860,30 @@ class SFFS:
                 accum[best[0], best[1]] += accum[i, j]
         return np.where(self.mask, accum, np.nan)
 
+    def _report_routing_conservation(self):
+        """Report routability (cells with no lower neighbour) and runoff conservation."""
+        if not hasattr(self, 'down_i'):
+            return
+        interior = self.mask.copy()
+        interior[0, :] = interior[-1, :] = interior[:, 0] = interior[:, -1] = False
+        no_lower = interior & (self.down_i < 0)
+        n_no_lower = int(np.sum(no_lower))
+        n_interior = int(np.sum(interior))
+        local_q = np.where(self.mask, np.maximum(self.net_rainfall, 0) * self.cell_area, 0.0)
+        total_runoff = float(np.nansum(local_q))
+        max_q = float(np.nanmax(self.flow_accum)) if self.flow_accum is not None else 0.0
+        conserved = (max_q / total_runoff * 100.0) if total_runoff > 0 else 0.0
+        max_cells = (max_q / (np.nanmax(local_q[local_q > 0]) if np.any(local_q > 0) else 1.0))
+        print(
+            f"Routing check: {n_no_lower}/{n_interior} interior cells without lower neighbour "
+            f"({n_no_lower / max(n_interior, 1) * 100:.2f}%); "
+            f"max accumulated Q = {max_q:.1f} m3/s of {total_runoff:.1f} m3/s total runoff "
+            f"({conserved:.1f}% conserved at peak cell, ~{max_cells:.0f} upstream cells)"
+        )
+        self.n_cells_no_lower = n_no_lower
+        self.runoff_total_m3s = total_runoff
+        self.runoff_conserved_frac = conserved / 100.0
+
     def _compute_topographic_drainage_area(self):
         """D8 upslope cell count (1 per cell); used to mask hillslope ponding."""
         unit = np.where(self.mask, 1.0, 0.0)
@@ -960,8 +1057,12 @@ class SFFS:
 
     def adaptive_diffusive_solver(self, max_iterations=None):
         """
-        Adaptive diffusive wave solver with resolution-dependent time stepping.
-        This is the final and most important step, simulating pressure-driven inundation.
+        Adaptive diffusive wave solver (paper §2.4, Eq. 15–19).
+        Velocity from the momentum balance (friction u|u|/h^(2/3) -> u ∝ h^(2/3)),
+        mass update on h^(5/3) so that discharge (not depth) is conserved.
+        Time stepping follows the paper's gradually-decreasing artificial
+        velocity: the advective fraction is ramped linearly from a large
+        initial value down to the physical one.
         """
         if not cfg.get('use_diffusive_solver', True):
             print("Skipping diffusive solver (use_diffusive_solver=false)")
@@ -974,68 +1075,57 @@ class SFFS:
             max_iterations = int(cfg.get('diffusive_max_iterations', 120))
         min_iterations = int(cfg.get('diffusive_min_iterations', 30))
 
-        # Resolution-dependent time step for stability
-        # CFL condition: dt ≤ dx / (max_velocity)
-        initial_dt = min(0.01, self.dx / (self.max_velocity * 10))  # Conservative CFL
-
+        # CFL-based initial step; the artificial-velocity ramp starts large.
+        initial_dt = min(0.01, self.dx / (self.max_velocity * 10))
         print(f"Using initial time step: {initial_dt:.4f}s (based on {self.dx:.0f}m resolution)")
 
-        # Initialize with current flow heights
+        # Initialize with the Manning-inverted flow heights.
         h = np.where(self.mask & (self.flow_height > 0), self.flow_height, 1e-3)
-        h = np.where(self.mask, np.clip(h, 1e-3, self.max_flow_height*0.5), np.nan)
+        h = np.where(self.mask, np.clip(h, 1e-3, self.max_flow_height * 0.5), np.nan)
         h = h.astype(np.float64)
 
-        dt = initial_dt
+        # Bed slope components along the D8 network (gravity term of Eq. 15/16)
+        if not hasattr(self, 'bed_slope_x'):
+            self._compute_steepest_descent_flow()
 
+        u_x = u_y = np.zeros(self.shape, dtype=np.float64)
         for iteration in range(max_iterations):
             h_prev = h.copy()
 
-            # Bed slope along flow network; pressure term from h^2/2 (paper Eq. 15–17)
-            if not hasattr(self, 'bed_slope_x'):
-                self._compute_steepest_descent_flow()
             h_limited = np.clip(h, 1e-6, self.max_flow_height)
             h_squared_limited = np.clip(h_limited**2, 1e-12, self.max_flow_height**2)
             grad_h2x, grad_h2y = self.compute_gradients(0.5 * h_squared_limited)
 
+            # Driving gradient: -dz/dx - d(h^2/2)/dx (Eq. 17 term in brackets)
             term_x = np.clip(self.bed_slope_x - grad_h2x, -5, 5)
             term_y = np.clip(self.bed_slope_y - grad_h2y, -5, 5)
 
-            # Compute velocities with resolution-dependent limits
             manning_limited = np.clip(self.manning_n, 0.01, 1.0)
-            h_power_limited = np.clip(h_limited**(3/2), 1e-9, 1e4)
+            # Physically consistent exponent: friction u|u|/h^(2/3) (Eq. 15/16)
+            # implies u = sqrt(h^(2/3)/n * grad), i.e. q ∝ h^(7/3). The h^(3/2)
+            # printed in Eq. 17 is inconsistent with the friction term.
+            h_vel = np.clip(h_limited**(2.0 / 3.0), 1e-9, 1e4)
 
-            vel_factor_x = h_power_limited / manning_limited * np.maximum(term_x, 0)
-            vel_factor_y = h_power_limited / manning_limited * np.maximum(term_y, 0)
-
+            vel_factor_x = h_vel / manning_limited * np.maximum(term_x, 0)
+            vel_factor_y = h_vel / manning_limited * np.maximum(term_y, 0)
             vel_factor_x = np.clip(vel_factor_x, 0, self.max_velocity**2)
             vel_factor_y = np.clip(vel_factor_y, 0, self.max_velocity**2)
+            u_x = np.clip(np.sqrt(np.where(self.mask, vel_factor_x, 0)), 0, self.max_velocity)
+            u_y = np.clip(np.sqrt(np.where(self.mask, vel_factor_y, 0)), 0, self.max_velocity)
 
-            u_x = np.sqrt(np.where(self.mask, vel_factor_x, 0))
-            u_y = np.sqrt(np.where(self.mask, vel_factor_y, 0))
+            # Discharge per unit width carried on h^(5/3) (Eq. 19)
+            h_pow = np.clip(h_limited**(5.0 / 3.0), 1e-15, 1e8)
+            q_x = h_pow * u_x
+            q_y = h_pow * u_y
 
-            u_x = np.clip(u_x, 0, self.max_velocity)
-            u_y = np.clip(u_y, 0, self.max_velocity)
-
-            # Compute discharge with stability
-            h_power_discharge = np.clip(h_limited**(5/3), 1e-15, 1e8)
-            q_x = h_power_discharge * u_x
-            q_y = h_power_discharge * u_y
-
-            # Compute divergence with proper spatial scaling
             div_qx = np.zeros_like(h)
             div_qy = np.zeros_like(h)
-
             div_qx[:, 1:-1] = np.where(
-                self.mask[:, 1:-1],
-                (q_x[:, 2:] - q_x[:, :-2]) / (2 * self.dx),
-                0
+                self.mask[:, 1:-1], (q_x[:, 2:] - q_x[:, :-2]) / (2 * self.dx), 0
             )
             div_qy[1:-1, :] = np.where(
-                self.mask[1:-1, :],
-                (q_y[2:, :] - q_y[:-2, :]) / (2 * self.dx),
-                0
+                self.mask[1:-1, :], (q_y[2:, :] - q_y[:-2, :]) / (2 * self.dx), 0
             )
-
             max_div = 2.0 / self.dx
             div_qx = np.clip(div_qx, -max_div, max_div)
             div_qy = np.clip(div_qy, -max_div, max_div)
@@ -1043,22 +1133,20 @@ class SFFS:
             source = np.where(self.mask, np.maximum(0, self.rainfall - self.infiltration), 0)
             source = np.clip(source, 0, 1e-5)
 
+            # Gradually decreasing artificial velocity (paper §2.4): ramp the
+            # advective time step linearly from `boost` x down to the physical dt.
+            boost0 = float(cfg.get('diffusive_dt_boost', 20.0))
+            frac = iteration / max(max_iterations - 1, 1)
+            dt = initial_dt * (1.0 + (boost0 - 1.0) * (1.0 - frac))
+
             h_update = dt * (div_qx + div_qy + source)
             max_update = self.max_flow_height * 0.05
             h_update = np.clip(h_update, -max_update, max_update)
 
-            h_new_pow = h_power_discharge + h_update
-            h_new_pow = np.clip(h_new_pow, 1e-15, 1e8)
-
-            h_new = h_new_pow**(3/5)
-            h_new = np.clip(h_new, 1e-6, self.max_flow_height)
-
+            h_new_pow = np.clip(h_pow + h_update, 1e-15, 1e8)
+            h_new = np.clip(h_new_pow**(3.0 / 5.0), 1e-6, self.max_flow_height)
             h = np.where(self.mask, h_new, np.nan)
 
-            # Adaptive time stepping
-            dt = initial_dt * (1 - iteration / max_iterations) * 0.8
-
-            # Check convergence (require a few iterations so Eq. 19 can redistribute depth)
             valid_mask = self.mask & ~np.isnan(h) & ~np.isnan(h_prev)
             if iteration >= min_iterations and np.any(valid_mask):
                 max_change = np.max(np.abs(h[valid_mask] - h_prev[valid_mask]))
@@ -1066,7 +1154,6 @@ class SFFS:
                     print(f"Diffusive solver converged after {iteration + 1} iterations")
                     break
 
-        # Store final results with resolution-appropriate bounds
         self.flow_height = np.where(self.mask, np.clip(h, 0, self.max_flow_height), np.nan)
         self.velocity = np.stack([np.clip(u_x, 0, self.max_velocity),
                                  np.clip(u_y, 0, self.max_velocity)], axis=-1)
@@ -1137,14 +1224,17 @@ class SFFS:
         """Execute the complete SFFS simulation with resolution-aware processing."""
         print(f"Starting SFFS simulation for {self.dx:.0f}m resolution data...")
 
-        # Step 1: Hydrological DEM correction (priority-flood; paper §2.1)
+        # Step 1: Hydrological DEM correction (monotone reconstruction; paper §2.1, Eq. 21)
         if use_taudem:
             print("Hydrological DEM correction: already done via TauDEM")
             self.dem_corrected = self.dem.copy()
         else:
-            print("Applying priority-flood depression filling...")
-            filled = fill_depressions(np.where(self.mask, self.dem, np.nan), nodata=np.nan)
-            self.dem_corrected = np.where(self.mask, filled, np.nan)
+            delta = float(cfg.get('dem_epsilon_delta', 1e-4))
+            print(f"Applying monotone DEM reconstruction (Eq. 21, delta={delta:.0e} m/cell)...")
+            corrected = hydro_correct_dem(
+                np.where(self.mask, self.dem, np.nan), delta=delta, nodata=np.nan
+            )
+            self.dem_corrected = np.where(self.mask, corrected, np.nan)
 
         # Step 2: Flow-direction network (shared by accumulation, Manning, f_ss)
         self._compute_steepest_descent_flow()
@@ -1155,6 +1245,9 @@ class SFFS:
 
         # Step 2b: Fast steady-state flow accumulation
         self.fast_flow_accumulation_sweep()
+
+        # Verification: routability and runoff conservation after Eq. 21 correction
+        self._report_routing_conservation()
 
         # Step 2b: Apply partial steady-state compensation (paper §2.3)
         self._apply_partial_steady_state_compensation()
@@ -1184,16 +1277,30 @@ class SFFS:
         }
 
     def _apply_partial_steady_state_compensation(self):
-        """Compute correction factor f_ss per paper Eq.(10–16) and rescale flow_accum.
+        """Compensation factor f_ss per paper §2.3, Eq. 4–14.
 
-        Uses geometric distance-to-outlet as catchment length s. Steady-state travel
-        distance s_ss ≈ v_mean * event_duration. For s > s_ss: f_ss = CDF(s_ss) = (s_ss/s)^(1+b);
-        otherwise f_ss = 1.
+        For each cell the catchment shape parameter b is solved from the two
+        conditions on the unit-count accumulation AF(1):
+          <s>   = dx * AF(AF(1)) / AF(1)          (Eq. 5)
+          1     = AF(1) * (dx / s_max)^(1+b)      (Eq. 6)
+        giving b = ln(AF(1)) / ln(s_max / dx) - 1  (per cell).
+        With s_ss the steady-state travel distance (v * T),
+          f_ss = CDF(s_ss / s_max) = (s_ss / s_max)^(1+b)   when s_max > s_ss
+          f_ss = 1                                            otherwise
+        and the compensated peak discharge q_c = f_ss * AF(dx^2 * R)  (Eq. 14).
         """
+        # Flow-path distance to outlet s (needed for s_max and the report)
         if self.dist_to_outlet is None:
             if not hasattr(self, 'down_i'):
                 self._compute_steepest_descent_flow()
             self._compute_flow_path_distance()
+
+        # Per-cell b from the unit-count accumulation (already in drainage_area)
+        unit_count = self.drainage_area  # AF(1) in cell counts, >=1 inside mask
+        if unit_count is None:
+            print("Skipping partial steady-state compensation (no unit accumulation)")
+            return
+
         d = self.dist_to_outlet
         d_finite = d[np.isfinite(d) & self.mask]
         if d_finite.size == 0:
@@ -1208,32 +1315,40 @@ class SFFS:
         if not np.isfinite(s_max) or s_max <= 0:
             print("Skipping partial steady-state compensation (invalid distance field)")
             return
-        mean_s = float(np.mean(d_finite))
-        ratio = mean_s / s_max
-        if ratio >= 1:
-            b_est = 1.0
-        else:
-            b_est = (2 * ratio - 1) / (1 - ratio)
-        b_est = np.clip(b_est, 0.0, 5.0)
-        self.b_parameter = b_est
         self.s_max = s_max
 
         v_mean = float(cfg.get('steady_state_velocity', 0.5))
         s_ss = v_mean * self.event_duration
-        print(
-            f"Partial steady-state: b={b_est:.2f}, s_max={s_max:.0f}m, "
-            f"s_ss={s_ss:.0f}m (v={v_mean:.2f} m/s, T={self.event_duration:.0f}s)"
-        )
-
-        s_local = np.maximum(d, self.dx)
-        f_ss = np.ones_like(d)
-        partial = (s_local > s_ss) & self.mask
-        f_ss[partial] = np.power(s_ss / s_local[partial], 1.0 + b_est)
-        f_ss = np.clip(f_ss, 0.05, 1.0)
-        self.f_ss = np.where(self.mask, f_ss, np.nan)
         self.s_ss = s_ss
 
-        self.flow_accum *= np.where(self.mask, f_ss, 1.0)
+        # Per-cell catchment shape parameter b (Eq. 6); AF(1) >= 1
+        af1 = np.maximum(unit_count, 1.0)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            b_cell = np.log(af1) / np.log(s_max / self.dx) - 1.0
+        b_cell = np.where(self.mask & np.isfinite(b_cell), b_cell, 0.0)
+        b_cell = np.clip(b_cell, -0.99, 5.0)
+        self.b_parameter = np.where(self.mask, b_cell, np.nan)
+
+        if s_max <= s_ss:
+            f_ss = np.ones(self.shape, dtype=np.float64)
+            print(
+                f"Partial steady-state: s_max={s_max:.0f}m <= s_ss={s_ss:.0f}m "
+                f"(v={v_mean:.2f} m/s, T={self.event_duration:.0f}s) -> f_ss=1 (full steady state)"
+            )
+        else:
+            ratio = np.clip(s_ss / s_max, 0.0, 1.0)
+            f_ss = np.power(ratio, 1.0 + b_cell)  # CDF(s_ss/s_max) = ratio^(1+b)
+            f_ss = np.clip(f_ss, 0.05, 1.0)
+            print(
+                f"Partial steady-state: per-cell b (median "
+                f"{np.nanmedian(self.b_parameter):.2f}), s_max={s_max:.0f}m, "
+                f"s_ss={s_ss:.0f}m -> f_ss=CDF(s_ss/s_max), "
+                f"median f_ss={np.nanmedian(f_ss[self.mask]):.3f}"
+            )
+        self.f_ss = np.where(self.mask, f_ss, np.nan)
+
+        # Compensated peak discharge (Eq. 14)
+        self.flow_accum *= np.where(self.mask, self.f_ss, 1.0)
 
 def _hillshade(dem: np.ndarray, mask: np.ndarray, dx: float) -> np.ndarray:
     z = np.where(mask, dem, np.nanmedian(dem[mask]))
@@ -1248,41 +1363,71 @@ def _hillshade(dem: np.ndarray, mask: np.ndarray, dx: float) -> np.ndarray:
 
 
 def visualize_results(results, output_directory, dem_arr=None, mask=None, dx=30.0, aspect='equal'):
-    """2×2 summary plus channel overlay on DEM hillshade."""
+    """2×3 summary plus channel overlay on DEM hillshade.
+
+    Panels: linear depth, flood surface draped on hillshade (visual flood-map
+    check), discharge, compensation factor f_ss, Manning n, arrival time.
+    """
     fig, axes = plt.subplots(2, 3, figsize=(16, 10))
+    ax_flat = axes.ravel()
+    event_dur = float(cfg.get('event_duration', 3600))
+
     panels = [
         ('flow_height', 'Peak Flow Height (m)', 'Blues',
-         lambda a: np.where(a > 1e-4, a, np.nan), None),
-        ('flow_height', 'Peak Flow Height (m, log)', 'Blues',
-         lambda a: np.where(a > 1e-4, np.log10(a), np.nan), 'log'),
+         lambda a: np.where(a > 1e-4, a, np.nan), 'flow_height'),
         ('discharge', 'Discharge D (log10 m³/s)', 'viridis',
          lambda a: np.where(a > 0, np.log10(np.maximum(a, 1e-10)), np.nan), None),
-        ('manning_n', "Manning n (M)", 'YlOrBr',
+        ('f_ss', 'Partial steady-state f_ss (-)', 'cividis',
+         lambda a: np.where(np.isfinite(a), a, np.nan), None),
+        ('manning_n', "Manning n (s m$^{-1/3}$)", 'YlOrBr',
          lambda a: a, None),
         ('arrival_time', 'Flood Arrival Time (s)', 'plasma',
-         lambda a: np.where(np.isfinite(a), a, np.nan), None),
+         lambda a: np.where(np.isfinite(a), a, np.nan), 'arrival'),
     ]
-    event_dur = float(cfg.get('event_duration', 3600))
-    for ax, (key, title, cmap, transform, _) in zip(axes.ravel(), panels[:6]):
-        if key not in results:
+
+    # Panel 1: linear flow height
+    ax = ax_flat[0]
+    key, title, cmap, transform, kind = panels[0]
+    data = transform(results[key])
+    vmax = np.nanpercentile(data, 95) if np.any(np.isfinite(data)) else None
+    vmin = np.nanpercentile(data, 5) if np.any(np.isfinite(data)) else None
+    im = ax.imshow(data, cmap=cmap, vmin=vmin, vmax=vmax, aspect=aspect)
+    ax.set_title(title); ax.set_xticks([]); ax.set_yticks([])
+    plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+    # Panel 2: flood surface draped over DEM hillshade (the "does it look like
+    # a flood" check the user cares about).
+    ax = ax_flat[1]
+    if dem_arr is not None and mask is not None and 'flow_height' in results:
+        hs = _hillshade(dem_arr, mask, dx)
+        ax.imshow(hs, cmap='gray', vmin=0, vmax=1, aspect=aspect)
+        h = results['flow_height']
+        ov = np.ma.masked_where(~(mask & (h > 0.02)), h)
+        hv = h[mask & (h > 0.02)]
+        vmax_h = np.nanpercentile(hv, 98) if hv.size else 1.0
+        im = ax.imshow(ov, cmap='Blues', vmin=0, vmax=max(vmax_h, 1e-3),
+                       aspect=aspect, alpha=0.85)
+        ax.set_title('Flood surface on hillshade (h > 2 cm)')
+        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label='h (m)')
+    else:
+        ax.set_visible(False)
+    ax.set_xticks([]); ax.set_yticks([])
+
+    # Panels 3-6
+    for ax, (key, title, cmap, transform, kind) in zip(ax_flat[2:], panels[1:]):
+        if key not in results or results[key] is None:
             ax.set_visible(False)
             continue
         data = transform(results[key])
-        if key == 'arrival_time':
-            vmax = event_dur
-            vmin = 0
+        if kind == 'arrival':
+            vmax, vmin = event_dur, 0
         elif key == 'manning_n':
             vmax = vmin = None
         else:
             vmax = np.nanpercentile(data, 95) if np.any(np.isfinite(data)) else None
-            if key == 'flow_height':
-                vmin = np.nanpercentile(data, 5) if np.any(np.isfinite(data)) else None
-            else:
-                vmin = 0
+            vmin = 0
         im = ax.imshow(data, cmap=cmap, vmin=vmin, vmax=vmax, aspect=aspect)
-        ax.set_title(title)
-        ax.set_xticks([])
-        ax.set_yticks([])
+        ax.set_title(title); ax.set_xticks([]); ax.set_yticks([])
         plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     plt.tight_layout()
     fig_path = os.path.join(output_directory, 'sffs_results.png')
@@ -1342,31 +1487,43 @@ if __name__ == '__main__':
     if results.get('velocity') is not None:
         results['velocity'][nan_mask] = np.nan
 
-    # 8. Mass Balance Validation
-    print("\n=== Mass Balance Validation ===")
-    # Total volume of rainfall input = rainfall_rate (m/s) * duration (s) * area (m^2)
+    # 8. Mass Balance Validation (consistent units: m3)
+    print("\n=== Mass Balance Validation (m3) ===")
+    # In: integral of net rainfall rate over domain and event duration.
     total_rainfall_volume = np.nansum(sffs.net_rainfall) * sffs.event_duration * sffs.cell_area
-    # Total volume stored on surface = flow_height (m) * area (m^2)
+    # Stored: integral of peak flow height over domain (upper bound on residence).
     total_stored_volume = np.nansum(results['flow_height']) * sffs.cell_area
-    # Steady-state routing: peak discharge at domain edges approximates outlet loss
+    # Out: integral of steady-state discharge leaving the domain over the event.
+    # At a steady state the flux through the outlet equals the accumulated
+    # upstream runoff, so sum the (un-clipped) accumulation on edge cells that
+    # have no lower interior neighbour, times duration.
     edge = np.zeros(sffs.shape, dtype=bool)
     edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
-    outlet_q = np.nansum(results['discharge'][edge & sffs.mask])
-    outlet_volume_est = outlet_q * sffs.event_duration
+    edge_outlet = edge & sffs.mask
+    outlet_volume = np.nansum(results['flow_accumulation'][edge_outlet]) * sffs.event_duration
 
-    print(f"Total Rainfall Input Volume: {total_rainfall_volume:,.2f} m3")
-    print(f"Total Stored Surface Volume: {total_stored_volume:,.2f} m3")
-    print(f"Estimated outlet volume (edge Q x T): {outlet_volume_est:,.2f} m3")
+    print(f"Rainfall input volume (R*T*A):              {total_rainfall_volume:,.0f} m3")
+    print(f"Peak stored surface volume (h*A):           {total_stored_volume:,.0f} m3")
+    print(f"Steady-state outlet volume (Q_edge*T):      {outlet_volume:,.0f} m3")
 
-    volume_difference = total_rainfall_volume - total_stored_volume
     if total_rainfall_volume > 0:
-        percentage_diff = (volume_difference / total_rainfall_volume) * 100
-        print(f"Volume Difference (Input - Stored): {volume_difference:,.2f} m3 ({percentage_diff:.2f}%)")
-        closed = (total_stored_volume + outlet_volume_est) / total_rainfall_volume * 100
-        print(f"Stored + outlet estimate as % of input: {closed:.1f}%")
+        closure = (total_stored_volume + outlet_volume) / total_rainfall_volume * 100.0
+        print(f"Closure (stored + outlet) / input:          {closure:.1f}%")
+        resid = total_rainfall_volume - total_stored_volume - outlet_volume
+        print(f"Residual (input - stored - outlet):         {resid:,.0f} m3 "
+              f"({resid / total_rainfall_volume * 100:.1f}%)")
+        # The two terms measure different things and need not sum to 100%:
+        # 'stored' is the instantaneous peak surface volume (upper bound on what
+        # is ponded at peak), while 'outlet' integrates the *steady-state* edge
+        # discharge over the whole event. A closure below 100% means part of the
+        # rain either had not yet reached the outlet within the event duration
+        # (partial steady state, f_ss < 1) or is stored on hillslopes that never
+        # route; above 100% would mean stored and routed volume overlap.
+        print("Note: stored = instantaneous peak ponded volume; outlet = steady-state "
+              "edge discharge x T. Closure <100% reflects partial steady state "
+              "(f_ss<1) plus non-routing hillslope storage; >100% would indicate overlap.")
     else:
-        print(f"Volume Difference (Input - Stored): {volume_difference:,.2f} m3")
-    print("Note: Steady-state SFFS routes most rainfall to domain edges; large (Input-Stored) % is expected.")
+        print("No rainfall input volume.")
 
     # 9. Write results to GeoTIFF
     print("\nWriting results to GeoTIFF files...")

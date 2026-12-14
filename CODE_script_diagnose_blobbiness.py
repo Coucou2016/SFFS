@@ -52,7 +52,9 @@ def connected_stats(h: np.ndarray, mask: np.ndarray, thresh_pct: float = 50) -> 
         return {"n_components": 0, "mean_area": 0, "max_area": 0}
     thr = np.percentile(valid, thresh_pct)
     binary = (h >= thr) & mask
-    labeled, n = ndimage.label(binary)
+    # 8-connectivity (queen): D8 routing connects diagonally, so the network
+    # structure must be measured with 8-connectivity to avoid artificial splits.
+    labeled, n = ndimage.label(binary, structure=np.ones((3, 3), int))
     if n == 0:
         return {"n_components": 0, "mean_area": 0, "max_area": 0}
     sizes = ndimage.sum(binary, labeled, range(1, n + 1))
@@ -65,7 +67,15 @@ def connected_stats(h: np.ndarray, mask: np.ndarray, thresh_pct: float = 50) -> 
 
 
 def speckle_index(h: np.ndarray, mask: np.ndarray) -> float:
-    """Fraction of high cells removed by median-3 vs original."""
+    """Fraction of wet cells altered by a 3x3 median filter.
+
+    NOTE (known metric artifact): this is a *raw* speckle measure. A thin
+    dendritic drainage network is only ~1 cell wide, so a 3x3 median filter
+    legitimately changes most of its cells even when the network is physically
+    correct. A high value here (e.g. 0.755 on the verified fixed run) therefore
+    does NOT indicate noise - it mostly reflects thin channel structure. Use
+    ``channel_aware_speckle_index`` to flag only *isolated* non-channel pixels.
+    """
     hm = np.where(mask, h, 0)
     med = median_filter(hm, size=3, mode="nearest")
     orig = (hm > 0) & mask
@@ -73,6 +83,47 @@ def speckle_index(h: np.ndarray, mask: np.ndarray) -> float:
         return 0.0
     changed = orig & (np.abs(hm - med) > 0.02 * np.maximum(hm, 1e-6))
     return float(changed.sum() / orig.sum())
+
+
+def channel_aware_speckle_index(h: np.ndarray, mask: np.ndarray,
+                                q: np.ndarray | None = None) -> float:
+    """Speckle fraction restricted to isolated NON-channel pixels.
+
+    The raw ``speckle_index`` over-counts on a correct dendritic network because
+    thin (1-cell-wide) channels are always modified by a 3x3 median filter. This
+    structure-aware variant only flags a wet cell as speckle if it is *not* part
+    of the drainage network, i.e. it has few wet 8-neighbours (isolated) and is
+    not a high-discharge channel cell.
+
+    A wet cell is considered legitimate network (and excluded from the speckle
+    count) when either:
+      * it has >= 2 wet 8-neighbours (it lies on a connected line), or
+      * it carries high discharge (q >= p75 of wet cells) - a real channel.
+
+    Returns the fraction of wet cells that are isolated speckle.
+    """
+    wet = (h > 0.02) & mask & np.isfinite(h)
+    if wet.sum() == 0:
+        return 0.0
+    # Count wet 8-neighbours for each wet cell.
+    kernel = np.ones((3, 3), dtype=int)
+    kernel[1, 1] = 0
+    neigh = ndimage.convolve(wet.astype(int), kernel, mode="constant", cval=0)
+    connected = neigh >= 2  # part of a connected line/network
+
+    if q is not None:
+        qv = q[mask & np.isfinite(q) & (q > 0)]
+        if qv.size >= 10:
+            thr = np.percentile(qv, 75)
+            channel = mask & (q >= thr)
+        else:
+            channel = np.zeros_like(wet)
+    else:
+        channel = np.zeros_like(wet)
+
+    legitimate = connected | channel
+    speckle = wet & ~legitimate
+    return float(speckle.sum() / wet.sum())
 
 
 def grid_artifact_corr(h: np.ndarray, mask: np.ndarray, dx: float) -> float:
@@ -93,6 +144,41 @@ def rain_correlation(h: np.ndarray, rain: np.ndarray, mask: np.ndarray) -> float
     if v.size < 10:
         return float("nan")
     return float(np.corrcoef(v, r)[0, 1])
+
+
+def valley_mask(dem: np.ndarray, mask: np.ndarray, window: int = 15, pct: float = 40) -> np.ndarray:
+    """Cells in the lowest `pct`% of local relative elevation (valley floors)."""
+    demf = np.where(mask, dem, np.nanmax(dem))
+    locmin = ndimage.minimum_filter(demf, size=window)
+    relief = np.where(mask, dem - locmin, np.nan)
+    thr = np.nanpercentile(relief[mask], pct)
+    return mask & (relief < thr)
+
+
+def network_connectivity(h: np.ndarray, mask: np.ndarray, thresh_pct: float = 50) -> dict:
+    """Fraction of the wet network in the largest connected component, and whether
+    a connected wet path exists from headwaters to the domain edge (outlet)."""
+    valid = h[mask & np.isfinite(h) & (h > 0)]
+    if valid.size == 0:
+        return {"net_largest_frac": 0.0, "net_components": 0, "outlet_connected": False}
+    thr = np.percentile(valid, thresh_pct)
+    binary = (h >= thr) & mask
+    labeled, n = ndimage.label(binary, structure=np.ones((3, 3), int))
+    if n == 0:
+        return {"net_largest_frac": 0.0, "net_components": 0, "outlet_connected": False}
+    sizes = ndimage.sum(binary, labeled, range(1, n + 1))
+    largest = int(np.max(sizes))
+    largest_frac = float(largest / np.sum(binary))
+    # outlet connectivity: does the largest component touch the domain edge?
+    edge = np.zeros_like(mask)
+    edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+    largest_label = int(np.argmax(sizes)) + 1
+    outlet_connected = bool(np.any((labeled == largest_label) & edge))
+    return {
+        "net_largest_frac": largest_frac,
+        "net_components": int(n),
+        "outlet_connected": outlet_connected,
+    }
 
 
 def analyze(label: str) -> dict:
@@ -124,7 +210,8 @@ def analyze(label: str) -> dict:
     metrics = {
         "label": label,
         "morans_i": morans_i(hm, mask),
-        "speckle_frac": speckle_index(hm, mask),
+        # Raw speckle: high on ANY thin dendritic network (known artifact).
+        "speckle_frac_raw": speckle_index(hm, mask),
         "grid_corr": grid_artifact_corr(hm, mask, dx),
         **{f"cc_{k}": v for k, v in connected_stats(hm, mask).items()},
     }
@@ -137,7 +224,33 @@ def analyze(label: str) -> dict:
                 np.corrcoef(np.log1p(hm[v]), np.log1p(q[v]))[0, 1]
             )
     metrics["h_p95_m"] = float(np.nanpercentile(h[mask & (h > 0)], 95)) if np.any(h[mask] > 0) else 0
-    metrics["wet_frac"] = float(np.sum((h > 0.002) & mask) / mask.sum())
+    # Wet fraction with a physically meaningful flood-depth threshold (2 cm):
+    # below this a cell only carries its own local-rain film, not routed flow.
+    wet_depth_threshold = 0.02
+    metrics["wet_frac"] = float(np.sum((h > wet_depth_threshold) & mask) / mask.sum())
+
+    # --- Structure-aware metrics (P7) ---
+    wet = mask & (h > wet_depth_threshold)
+    # 1. fraction of total water depth in high-drainage-area cells (Q >= p90)
+    if q is not None:
+        qp = q[mask & (q > 0)]
+        if qp.size >= 10:
+            thr90 = np.percentile(qp, 90)
+            hiq = mask & (q >= thr90)
+            htot = float(np.nansum(np.where(mask & (h > 0), h, 0)))
+            hhi = float(np.nansum(np.where(hiq & (h > 0), h, 0)))
+            metrics["depth_in_highQ_frac"] = (hhi / htot) if htot > 0 else 0.0
+    # 2. wet-cell / valley-floor agreement
+    vm = valley_mask(dem, mask)
+    metrics["valley_frac_of_domain"] = float(np.sum(vm) / mask.sum())
+    metrics["wet_in_valley_frac"] = (
+        float(np.sum(wet & vm) / np.sum(wet)) if np.sum(wet) > 0 else 0.0
+    )
+    # 3. network connectivity (largest component + headwaters->outlet path)
+    metrics.update(network_connectivity(hm, mask))
+    # 4. structure-aware speckle: isolated non-channel pixels only (excludes
+    #    legitimate thin channels; the raw speckle_frac_raw over-counts these).
+    metrics["speckle_frac_channel_aware"] = channel_aware_speckle_index(hm, mask, q)
     return metrics
 
 
