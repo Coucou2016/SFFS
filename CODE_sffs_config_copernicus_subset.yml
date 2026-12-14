@@ -1,0 +1,40 @@
+# ALTERNATIVE config (task B): flatter Copernicus GLO-30 subset, used ONLY to
+# evaluate the paper step-4 diffusive solver on gentler terrain. This is NOT the
+# default; select it with `set SFFS_CONFIG=sffs_config_copernicus_subset.yml`.
+# The verified default remains sffs_config.yml (6.8 km SRTM tile, solver OFF).
+base_dir: .
+input_dir: input
+output_dir: output_copernicus_subset
+dem_name: data/dem/copernicus_flat_subset_utm50n.tif
+
+# This subset is a valley-floor window (median slope ~0.03, core p25 ~0.003),
+# flatter than the default SRTM tile (~0.05). It is the regime in which the
+# 2018 Bout & Jetten paper suggests a diffusive term may help spread ponding.
+
+rainfall_mode: uniform
+rain_gain: 2.0
+event_duration: 3600
+default_manning: 0.10
+min_dem_elevation: 0.0
+steady_state_velocity: 0.8
+manning_min_slope: 0.001
+
+use_d8_accumulation: true
+stream_burn_depth: 0.0
+stream_burn_percentile: 90
+
+# Task B toggles use_diffusive_solver on/off at runtime (see scripts/run_copernicus_diffusive_test.py);
+# this value is the baseline (solver state under test).
+use_diffusive_solver: false
+diffusive_dt_boost: 20.0
+diffusive_max_iterations: 150
+diffusive_min_iterations: 45
+
+s_max_percentile: 100
+drainage_area_percentile: 0
+hillslope_slope_taper: 0
+channel_upstream_factor: 0
+
+smooth_discharge: false
+smooth_flow_height: false
+use_taudem: false
