@@ -22,10 +22,10 @@ The method is described in three papers, all included in this repository:
 
 The algorithm as coded follows four steps from the 2022/2023 papers:
 
-1. **Steady-state flow accumulation** on a hydrologically corrected DEM (§2.1)
-2. **Inversion of flow accumulation** to flow height via Manning's law, `h = (q/Δx · n/√s)^(3/5)` (§2.2)
-3. **Compensation for partial steady state**, `f_ss` (§2.3)
-4. **Adaptive diffusive-wave solver** to refine pressure-driven inundation (§2.4)
+1. **Steady-state flow accumulation** on a hydrologically corrected DEM (§2.1) — **working**
+2. **Inversion of flow accumulation** to flow height via Manning's law, `h = (q/Δx · n/√s)^(3/5)` (§2.2) — **working**
+3. **Compensation for partial steady state**, `f_ss` (§2.3) — **working** (active: median `f_ss` ≈ 0.76, compensates peak to 61.6 m³/s)
+4. **Adaptive diffusive-wave solver** to refine pressure-driven inundation (§2.4) — **off by design** (see P3 in `CROSS_REVIEW_ISSUES.md`: on these steep short tiles the local solver velocity cannot retain the Manning-inverted storage, so the channel collapses; verified on both the steep default tile and a flatter Copernicus subset)
 
 ## Study area and data
 
@@ -38,7 +38,8 @@ sizes are in metres (the WGS84 degree grid made `dx ≈ 0` and broke the kinemat
 | `DATA_SRTM-GL1_N26E119_raw.hgt.gz` | Raw downloaded SRTM tile (source data) |
 | `DATA_DEM_fuzhou-srtm30m-utm50n.tif` | Clipped + reprojected DEM, 205 × 225 cells, −3.7 to 101.7 m |
 | `INPUT_dem_fuzhou-srtm30m-utm50n.tif` | The DEM actually read by the code at runtime |
-| `DATA_DEM_copernicus-glo30-fuzhou-wgs84.tif` | Larger-area Copernicus GLO-30 backup DEM (WGS84, not wired into the pipeline) |
+| `DATA_DEM_copernicus-glo30-fuzhou-wgs84.tif` | Larger-area Copernicus GLO-30 backup DEM (WGS84, not wired into the default pipeline) |
+| `DATA_DEM_copernicus-flat-subset-utm50n.tif` | Flatter valley-floor subset of the Copernicus DEM, reprojected to UTM 50N @ 30 m — used to test the diffusive solver on gentler terrain (task B; see `CODE_sffs_config_copernicus_subset.yml`) |
 | `INPUT_rainfall-aligned-utm50n.tif` | Rainfall raster aligned to the DEM grid |
 | `DATA_DEM_SOURCES.txt` | Provenance and licensing notes for the elevation data |
 
@@ -52,9 +53,16 @@ The pipeline is a plain Python script; there is no package to install beyond the
 
 ```bash
 python CODE_script_prepare_fuzhou_dem.py      # download SRTM, clip, reproject, write DEM + rainfall
-python CODE_test_sffs_main_pipeline.py        # run SFFS, write results
-python CODE_script_verify_accumulation.py     # independent check of the flow-accumulation field
+python CODE_test_sffs_main_pipeline.py        # run SFFS (default tile, solver OFF), write results
+python CODE_script_verify_accumulation.py     # independent demo of the original P1 plateau mechanism
 python CODE_script_diagnose_blobbiness.py     # optional: spatial-pattern diagnostics
+```
+
+Optional (task B — diffusive-solver evaluation on the flatter Copernicus subset):
+
+```bash
+python CODE_script_prepare_copernicus_subset.py        # clip + reproject the flat valley subset
+python CODE_script_run_copernicus_diffusive_test.py    # run solver ON vs OFF and compare
 ```
 
 > The scripts in this repository reference the paths of the **original** project layout
@@ -66,40 +74,44 @@ python CODE_script_diagnose_blobbiness.py     # optional: spatial-pattern diagno
 
 ## Results
 
-`OUTPUT_figure_2x3-panels.png` shows six panels: flow accumulation, flow height (linear and log),
-discharge, Manning's *n*, and arrival time. `OUTPUT_figure_dem-hillshade-channel-overlay.png`
-overlays the discharge network on a DEM hillshade.
+`OUTPUT_figure_2x3-panels.png` shows six panels: peak flow height (linear), the flood surface draped
+on a DEM hillshade, discharge (log₁₀ m³/s), the partial steady-state factor `f_ss`, Manning's *n*,
+and arrival time. `OUTPUT_figure_dem-hillshade-channel-overlay.png` overlays the discharge network
+on a DEM hillshade.
 
-Latest verified run:
+Latest verified run (round R21, the current fixed state):
 
 | Quantity | Value |
 |---|---|
-| Peak flow height | 0.004 – 0.559 m (mean 0.025 m) |
-| Peak discharge | 0.025 – 3.60 m³/s |
-| Arrival time | 0 – 2715 s (p95 ≈ 903 s) |
+| Peak flow height | 0.004 – 3.07 m (mean 0.078 m) |
+| Peak discharge | 0.025 – 61.6 m³/s (compensated by `f_ss`; uncompensated maxQ 895.4 m³/s) |
+| Runoff conserved at peak cell | **80.1 %** (was 0.32 % before the P1 fix) |
+| Unroutable interior cells | **0 %** (was 38.9 % before the P1 fix) |
+| Mass-balance closure | **87.5 %** ((stored + outlet) / rainfall input, consistent m³) |
+| Arrival time | 0 – 37,197 s (p95 ≈ 9,051 s) |
 | Domain | 225 × 205 cells @ 30 m (~6.8 × 6.2 km) |
-| Mass-balance "gap" | 75.3 % of rainfall volume not stored on surface |
+| Network structure | dendritic: `net_largest_frac` 0.976, `outlet_connected` true, wet-in-valley 70.8 % |
 
 The raster outputs are `OUTPUT_flow-height.tif`, `OUTPUT_discharge.tif`,
 `OUTPUT_flow-accumulation.tif`, and `OUTPUT_arrival-time.tif`.
 
-## Current status — please read this before drawing conclusions
+## Current status
 
-**The pipeline runs end to end and produces every output listed above.** However, an independent
-review found that the **flow-accumulation field does not conserve mass**. The depression-filling step
-leaves 38.9 % of cells with no strictly lower neighbour (up from 4.7 % before filling), so D8 routing
-terminates there and the network gathers only **0.32 %** of the runoff generated across the domain —
-a peak of 3.60 m³/s against 1,118 m³/s of generated runoff.
+**The severe issues found by the original cross-review have been fixed and verified.** The
+flow-accumulation field now conserves mass: a monotone DEM reconstruction per the paper's Eq. 21
+(`S_mod = max(δ, S(x))`, δ = 1e-4 m/cell) guarantees every interior cell a strictly lower neighbour,
+restoring full drainage connectivity. Unroutable cells dropped from 38.9 % to 0 %, and runoff
+conserved at the peak cell rose from 0.32 % to **80.1 %** (peak discharge 3.60 → 895.4 m³/s
+uncompensated). The result is a genuine channelised flood surface, not the patchy local-runoff sheet
+that motivated the review.
 
-This is the direct cause of the "patchy / blobby" appearance of the flow-height map that motivated
-the review: depth degenerates into a thin local-runoff sheet scaled by slope, rather than a
-channelised flood surface.
-
-The claim is reproducible without the pipeline — `CODE_script_verify_accumulation.py` re-implements
-only the filling and routing steps and prints the diagnostics above. A full, evidence-backed problem
-list with line-level references is in [`CROSS_REVIEW_ISSUES.md`](CROSS_REVIEW_ISSUES.md), and a
-round-by-round record of the ten optimisation cycles that preceded it is in
-[`REPORT_iteration-log-10-rounds.txt`](REPORT_iteration-log-10-rounds.txt).
+A full, evidence-backed account of what was wrong and how each item was resolved is in
+[`CROSS_REVIEW_ISSUES.md`](CROSS_REVIEW_ISSUES.md): **P1, P2, P4–P10 are fixed/resolved**, and
+**P3 is closed by design** (the diffusive solver is kept off for physical, not discretisation,
+reasons — see that file). `CODE_script_verify_accumulation.py` still reproduces the *original* P1
+plateau mechanism (it intentionally applies classic priority-flood without the Eq. 21 δ increment,
+to show why the fix was needed). The round-by-round record of all optimisation and repair cycles
+(R1–R24) is in [`REPORT_iteration-log-10-rounds.txt`](REPORT_iteration-log-10-rounds.txt).
 
 ## Repository contents
 
@@ -126,8 +138,8 @@ implementation against the papers. Concretely:
 
 - The three papers are present as Markdown **and** HTML, so equations and figures survive either parsing path.
 - The exact input rasters and the resulting output rasters are both present, so a reviewer can re-derive or falsify the reported numbers.
-- The ten-round optimisation log and the before/after diagnostic numbers are present, so the *history* of the tuning is auditable, not just the final state.
-- `CROSS_REVIEW_ISSUES.md` states the known problems up front, so a reviewer can confirm or dispute them rather than rediscovering them.
+- The R1–R24 optimisation/repair log and the before/after diagnostic numbers are present, so the *history* of the tuning is auditable, not just the final state.
+- `CROSS_REVIEW_ISSUES.md` states the known problems up front **and how each was resolved**, so a reviewer can confirm or dispute them rather than rediscovering them.
 
 ## Licensing and attribution
 
